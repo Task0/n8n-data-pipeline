@@ -1,0 +1,109 @@
+{
+  "name": "Data Processing Pipeline — ETL Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "process-data",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook",
+      "name": "Webhook — Receive Data",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [250, 300],
+      "webhookId": "process-data"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate incoming records, filter out invalid ones\nconst data = $input.first().json;\nconst records = Array.isArray(data.records) ? data.records : (Array.isArray(data) ? data : []);\n\nconst validated = records.filter(r => {\n  // Required fields\n  if (!r.id || !r.value) return false;\n  // Value must be positive number\n  if (typeof r.value !== 'number' || r.value <= 0) return false;\n  return true;\n});\n\nconst rejected = records.length - validated.length;\n\nreturn [{\n  json: {\n    validated_records: validated,\n    rejected_count: rejected,\n    total_received: records.length,\n    batch_id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`\n  }\n}];"
+      },
+      "id": "validate",
+      "name": "Validate & Clean",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Transform: enrich records with derived fields\nconst input = $input.first().json;\nconst records = input.validated_records;\nconst now = new Date().toISOString();\n\nconst transformed = records.map(r => ({\n  ...r,\n  processed_at: now,\n  category: r.value > 1000 ? 'high' : r.value > 100 ? 'medium' : 'low',\n  vat_amount: Math.round(r.value * 0.17 * 100) / 100,\n  total_with_vat: Math.round(r.value * 1.17 * 100) / 100\n}));\n\n// Summary for reporting\nconst summary = {\n  total_records: transformed.length,\n  total_value: transformed.reduce((s, r) => s + r.value, 0),\n  avg_value: transformed.length ? Math.round(transformed.reduce((s, r) => s + r.value, 0) / transformed.length) : 0,\n  categories: {\n    high: transformed.filter(r => r.category === 'high').length,\n    medium: transformed.filter(r => r.category === 'medium').length,\n    low: transformed.filter(r => r.category === 'low').length\n  }\n};\n\nreturn [{\n  json: {\n    batch_id: input.batch_id,\n    records: transformed,\n    summary: summary,\n    rejected: input.rejected_count,\n    total_received: input.total_received\n  }\n}];"
+      },
+      "id": "transform",
+      "name": "Transform & Enrich",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [750, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5432/rest/v1/listings",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.records }}",
+        "options": {
+          "timeout": 10000,
+          "response": { "response": { "fullResponse": false } }
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "id": "pg-insert",
+      "name": "PostgreSQL Insert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1000, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate processing report\nconst input = $input.first().json;\nconst s = input.summary;\n\nconst report = {\n  timestamp: new Date().toISOString(),\n  batch_id: input.batch_id,\n  status: 'completed',\n  summary: `Processed ${s.total_records} records (${input.rejected} rejected). Total value: ${s.total_value} KM. Avg: ${s.avg_value} KM.`,\n  distribution: `High: ${s.categories.high}, Medium: ${s.categories.medium}, Low: ${s.categories.low}`\n};\n\nreturn [{\n  json: report\n}];"
+      },
+      "id": "report",
+      "name": "Generate Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 300]
+    },
+    {
+      "parameters": {
+        "fromEmail": "noreply@example.com",
+        "toEmail": "admin@example.com",
+        "subject": "={{ `Data Processing Report — ${$json.batch_id}` }}",
+        "text": "={{ `Status: ${$json.status}\n${$json.summary}\nDistribution: ${$json.distribution}` }}"
+      },
+      "id": "email",
+      "name": "Email Notification",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [1500, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'ok', batch_id: $('Transform & Enrich').first().json.batch_id, records_processed: $('Transform & Enrich').first().json.summary.total_records, rejected: $('Transform & Enrich').first().json.rejected }) }}"
+      },
+      "id": "response",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1750, 300]
+    }
+  ],
+  "connections": {
+    "Webhook — Receive Data": { "main": [[{ "node": "Validate & Clean", "type": "main", "index": 0 }]] },
+    "Validate & Clean": { "main": [[{ "node": "Transform & Enrich", "type": "main", "index": 0 }]] },
+    "Transform & Enrich": { "main": [[{ "node": "PostgreSQL Insert", "type": "main", "index": 0 }]] },
+    "PostgreSQL Insert": { "main": [[{ "node": "Generate Report", "type": "main", "index": 0 }]] },
+    "Generate Report": { "main": [[{ "node": "Email Notification", "type": "main", "index": 0 }]] },
+    "Email Notification": { "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "tags": [
+    { "name": "etl" },
+    { "name": "data-processing" },
+    { "name": "automation" },
+    { "name": "demo" }
+  ]
+}
